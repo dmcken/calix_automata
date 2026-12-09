@@ -23,6 +23,10 @@ What this module relies on, as observed on E7-20 release 3.4:
   ``<children>``.
 - Looking up an object that doesn't exist is an ``<rpc-error>`` with the
   message "Object not found".
+- Operations are ``<action><action-type>NAME</action-type><action-args>
+  ...</action-args></action>`` RPCs; an unknown NAME gives "Unknown
+  action-type". ``reset-ont`` takes ``<object>`` naming the ONT and answers
+  "ONT not found." for an unknown ID.
 
 Transport: with "SSH legacy algorithms" enabled (the default on these
 releases) the E7's SSH server only offers diffie-hellman-group1-sha1,
@@ -391,7 +395,8 @@ class E7Client:
             list[dict]: One dict per ONT, keyed by E7 attribute name (see
                 ONT_CONFIG_ATTRS / ONT_STATE_ATTRS) plus 'ont' (ID) and
                 'pon' ("card/port"). Values are strings as the E7 sends them,
-                e.g. 'opt-sig-lvl': '-22.000' (dBm), 'uptime': '413105' (s).
+                e.g. 'opt-sig-lvl': '-22.000' (dBm), 'uptime': '413105' (s; not
+                reset when the ONT reboots, so not the ONT's own uptime).
         '''
         config = self.list_children('Ont', 'ont', ONT_CONFIG_ATTRS)
         state = self.list_children('Ont', 'ont', ONT_STATE_ATTRS, state=True)
@@ -423,6 +428,31 @@ class E7Client:
             if mac:
                 index[mac] = ont_id
         return index
+
+    def reset_ont(self, ont_id: str | int) -> bool:
+        '''Reboot one ONT (``reset-ont`` action). This interrupts the
+        subscriber's service until the ONT has restarted and re-ranged,
+        typically a minute or two.
+
+        Args:
+            ont_id (str | int): ONT logical ID.
+
+        Returns:
+            bool: True if the E7 accepted the reset, False if no ONT has
+                that ID.
+
+        Raises:
+            NetconfError: the E7 rejected the request for another reason.
+        '''
+        obj = f'<object><type>Ont</type><id><ont>{int(ont_id)}</ont></id></object>'
+        try:
+            self.rpc('<action><action-type>reset-ont</action-type>'
+                     f'<action-args>{obj}</action-args></action>')
+        except NetconfError as exc:
+            if (exc.message or '').rstrip('.') == 'ONT not found':
+                return False
+            raise
+        return True
 
     def find_ont_by_mac(self, mac: str) -> dict | None:
         '''Find an ONT by ONU MAC (any common format); full detail or None.'''

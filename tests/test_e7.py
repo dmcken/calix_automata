@@ -86,6 +86,35 @@ def test_other_rpc_errors_raise():
     assert info.value.message == 'attr-list value not provided'
 
 
+OK = '<rpc-reply xmlns="urn:ietf:params:netconf:base:1.0"><ok/></rpc-reply>'
+
+
+def test_reset_ont_sends_action():
+    client, sent = client_with([OK])
+    assert client.reset_ont('1001') is True
+    assert sent == ['<action><action-type>reset-ont</action-type><action-args>'
+                    '<object><type>Ont</type><id><ont>1001</ont></id></object>'
+                    '</action-args></action>']
+
+
+def test_reset_ont_missing_returns_false():
+    client, _ = client_with([rpc_error('ONT not found.')])
+    assert client.reset_ont(999999) is False
+
+
+def test_reset_ont_other_errors_raise():
+    client, _ = client_with([rpc_error('Permission denied')])
+    with pytest.raises(exceptions.NetconfError):
+        client.reset_ont(1001)
+
+
+def test_reset_ont_rejects_non_numeric_id():
+    client, sent = client_with([])
+    with pytest.raises(ValueError):
+        client.reset_ont('1</ont><x>')
+    assert sent == []
+
+
 def test_list_children_follows_pagination():
     client, sent = client_with([
         page(ont_child(1, '02:00:5e:00:00:01') + ont_child(2, '02:00:5e:00:00:02'), more=True),

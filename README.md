@@ -9,11 +9,11 @@ interface.
   should behave the same (same release train, the namespace is read from the
   device's hello) but is not yet verified.
 
-Read-only for now: list ONTs, look one up by ID or ONU MAC, and read its
-configuration plus live state (status, optical levels, range, bit error
-rates, uptime, firmware, alarm counts). Generic `get_object()` /
-`list_children()` / `rpc()` are available for anything else the object
-model exposes. No provisioning, reset or upgrade support yet.
+List ONTs, look one up by ID or ONU MAC, and read its configuration plus
+live state (status, optical levels, range, bit error rates, uptime,
+firmware, alarm counts); reboot an ONT with `reset_ont()`. Generic
+`get_object()` / `list_children()` / `rpc()` are available for anything
+else the object model exposes. No provisioning or upgrade support yet.
 
 ## Requirements
 
@@ -60,11 +60,16 @@ Useful if you call `rpc()` / `get_object()` yourself:
   `<get-more/>` nor bare `<more/>` operations exist.
 - A missing object is an `<rpc-error>` "Object not found" (returned as an
   empty dict by `get_object()` / `get_ont()`).
+- Operations are `<action><action-type>NAME</action-type><action-args>
+  ...</action-args></action>`; an unknown NAME is "Unknown action-type".
+  `reset-ont` takes `<object><type>Ont</type><id><ont>ID</ont></id>
+  </object>` and answers "ONT not found." for an unknown ID (`reset_ont()`
+  returns False then).
 
 ## Install
 
 ```sh
-pip install "calix_automata @ git+https://github.com/dmcken/calix_automata.git@v0.1.0"
+pip install "calix_automata @ git+https://github.com/dmcken/calix_automata.git@v0.2.0"
 ```
 
 ## Running tests
@@ -93,12 +98,20 @@ Look up one ONT by its ONU MAC (any common format):
 with calix_automata.E7Client('192.0.2.10', 'user', 'password') as e7:
     ont = e7.find_ont_by_mac('02-00-5E-00-10-01')
     if ont:
-        print(ont['subscr-id'], ont['opt-sig-lvl'], ont['range-length'], ont['uptime'])
+        print(ont['subscr-id'], ont['opt-sig-lvl'], ont['range-length'], ont['op-stat'])
+```
+
+Reboot an ONT (interrupts the subscriber's service for a minute or two):
+```python
+with calix_automata.E7Client('192.0.2.10', 'user', 'password') as e7:
+    if not e7.reset_ont(1001):
+        print('no such ONT')
 ```
 
 ONT dicts use the E7's own attribute names, values as strings exactly as
 sent (`'opt-sig-lvl': '-22.000'` dBm, `'fe-opt-lvl': 'na'` when unknown,
-`'uptime'` in seconds, `'response-time'` in ns, bit error rates as the
+`'uptime'` in seconds (not the ONT's own uptime - it keeps counting
+through `reset_ont()`), `'response-time'` in ns, bit error rates as the
 exponent n of 10^-n), plus `ont` (ID) and `pon` ("card/port").
 
 Errors are `calix_automata.exceptions.WrongPassword`, `DeviceUnavailable`
