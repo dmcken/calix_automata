@@ -652,6 +652,40 @@ class E7Client:
                     })
         return services
 
+    def list_eth_services(self) -> list[dict]:
+        '''Every Ethernet service on the OLT, in one paged listing - much
+        cheaper than ont_services() per ONT for an overview.
+
+        Returns:
+            list[dict]: One dict per service: 'ont', 'slot', 'port', 'index',
+                'name', 'admin', 'tag-action' and 'bw-prof' (display names).
+        '''
+        services = []
+        after = ''
+        while True:
+            reply = self.rpc(self._filter(
+                '<object><type>System</type><id/><children><type>EthSvc</type>'
+                f'{after}<attr-list>admin tag-action bw-prof</attr-list></children></object>',
+                False))
+            last = None
+            for child in reply.iter():
+                if _local(child.tag) != 'child':
+                    continue
+                ident = next(e for e in child if _local(e.tag) == 'id')
+                parts = {_local(e.tag): e for e in ident}
+                fields = object_fields(child)
+                services.append({
+                    'ont': parts['ont'].text, 'slot': parts['ontslot'].text,
+                    'port': parts['ontethany'].text, 'index': parts['ethsvc'].text,
+                    'name': parts['ethsvc'].get('name', ''),
+                    'admin': fields.get('admin', ''), 'tag-action': fields.get('tag-action', ''),
+                    'bw-prof': fields.get('bw-prof', ''),
+                })
+                last = ''.join(f'<{_local(e.tag)}>{e.text}</{_local(e.tag)}>' for e in ident)
+            if last is None or not any(_local(e.tag) == 'more' for e in reply.iter()):
+                return services
+            after = f'<after><type>EthSvc</type><id>{last}</id></after>'
+
     def _children(self, obj_type: str, id_xml: str, child_type: str = '') -> list[tuple[str, str]]:
         '''(type, inner id XML) of an object's configured children; empty
         for objects that can't have any.'''

@@ -310,6 +310,26 @@ def test_ont_services_walks_slots_and_ports():
     }]
 
 
+def svc_child(ont, admin='enabled'):
+    return (f'<child><type>EthSvc</type><id><ont>{ont}</ont><ontslot>8</ontslot>'
+            '<ontethany>1</ontethany><ethsvc name="Data1">1</ethsvc></id>'
+            f'<admin>{admin}</admin><tag-action><type>SvcTagAction</type><id>'
+            '<svctagaction name="Tag_Data_v0100">1</svctagaction></id></tag-action>'
+            '<bw-prof><type>BwProf</type><id><bwprof name="BW 1G">7</bwprof></id></bw-prof>'
+            '</child>')
+
+
+def test_list_eth_services_pages_on_full_id():
+    client, sent = client_with([page(svc_child(1001) + svc_child(1002, 'disabled'), more=True),
+                                page(svc_child(1003))])
+    services = client.list_eth_services()
+    assert [s['ont'] for s in services] == ['1001', '1002', '1003']
+    assert services[1]['admin'] == 'disabled'
+    assert services[0]['tag-action'] == 'Tag_Data_v0100' and services[0]['name'] == 'Data1'
+    assert ('<after><type>EthSvc</type><id><ont>1002</ont><ontslot>8</ontslot>'
+            '<ontethany>1</ontethany><ethsvc>1</ethsvc></id></after>') in sent[1]
+
+
 def test_ont_services_missing_ont():
     client, _ = client_with([rpc_error('Object not found')])
     assert client.ont_services(999999) == []

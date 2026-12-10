@@ -12,8 +12,8 @@ interface.
 List ONTs, look one up by ID or ONU MAC, and read its configuration plus
 live state (status, optical levels, range, bit error rates, uptime,
 firmware, alarm counts); reboot an ONT with `reset_ont()`. List the ONTs
-each PON sees (`discovered_onts()`, provisioned or not) and an ONT's
-Ethernet services (`ont_services()`). Provision: create and delete ONTs and
+each PON sees (`discovered_onts()`, provisioned or not) and Ethernet services, per ONT (`ont_services()`) or the whole OLT in one
+paged listing (`list_eth_services()`). Provision: create and delete ONTs and
 Ethernet services, swap an ONT's serial number, enable/disable a service.
 Generic `get_object()` / `list_children()` / `edit()` / `rpc()` are
 available for anything else the object model exposes. No firmware upgrade
@@ -89,7 +89,7 @@ Useful if you call `rpc()` / `get_object()` yourself:
 ## Install
 
 ```sh
-pip install "calix_automata @ git+https://github.com/dmcken/calix_automata.git@v0.3.0"
+pip install "calix_automata @ git+https://github.com/dmcken/calix_automata.git@v0.3.1"
 ```
 
 ## Running tests

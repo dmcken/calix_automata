@@ -14,7 +14,7 @@ from .e7 import (
 
 # Versions should comply with PEP 440:
 # https://www.python.org/dev/peps/pep-0440/
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     'DISC_ONT_ATTRS',
