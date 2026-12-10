@@ -27,6 +27,22 @@ What this module relies on, as observed on E7-20 release 3.4:
   ...</action-args></action>`` RPCs; an unknown NAME gives "Unknown
   action-type". ``reset-ont`` takes ``<object>`` naming the ONT and answers
   "ONT not found." for an unknown ID.
+- Configuration changes are ``<edit-config>`` on ``<running/>`` (there is no
+  candidate datastore) with ``operation="create|merge|delete"`` on the
+  ``<object>``; they take effect and persist immediately. References to
+  other objects (ONT profile, service tag action, bandwidth profile) are by
+  numeric ID - replies also carry the display name as a ``name`` attribute
+  (``<ontprof name="844G">157</ontprof>``). Creating an existing ONT gives
+  "ONT already exists."; an ONT that still has Ethernet services can't be
+  deleted until they are.
+- Ethernet services (``EthSvc``) hang off an ONT port and are addressed as
+  ``<ont>N</ont><ontslot>S</ontslot><ontethany>P</ontethany><ethsvc>I</ethsvc>``
+  whatever the port type - e.g. slot 8 port 1 is the residential-gateway
+  (``OntRg``) port of GigaCenter ONTs such as the 844G, slot 3 their Ethernet
+  ports (``OntEthGe``).
+- ONTs the OLT sees on its PONs, provisioned or not, are ``DiscOnt``
+  children of System (``<get>``), keyed by vendor ID + serial
+  (``CXNK1a2b3c``) and carrying the ONU MAC and, if provisioned, the ONT ID.
 
 Transport: with "SSH legacy algorithms" enabled (the default on these
 releases) the E7's SSH server only offers diffie-hellman-group1-sha1,
@@ -49,8 +65,9 @@ import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape, quoteattr
 
-from .exceptions import DeviceUnavailable, NetconfError, WrongPassword
+from .exceptions import AlreadyExists, DeviceUnavailable, NetconfError, NotFound, WrongPassword
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +93,19 @@ ONT_CONFIG_ATTRS = (
     'subscr-id', 'descr', 'serno', 'reg-id', 'linked-pon', 'admin',
     'low-rx-opt-pwr-ne-thresh', 'high-rx-opt-pwr-ne-thresh',
 )
+# Attributes of ONTs seen on the PONs (DiscOnt, <get>).
+DISC_ONT_ATTRS = (
+    'vendor', 'model', 'onu-mac', 'mta-mac', 'reg-id', 'pon', 'clei',
+    'ont', 'subscr-id', 'descr', 'ontprof',
+)
+# Ethernet service attributes returned by ont_services().
+ETH_SVC_ATTRS = ('admin', 'tag-action', 'bw-prof', 'descr', 'out-tag', 'in-tag', 'mcast-prof')
+# Residential-gateway port of GigaCenter ONTs (844G and similar): the
+# default place for a subscriber's data service.
+RG_SLOT = 8
+RG_PORT = 1
+SERIAL_RE = re.compile(r'^[0-9a-fA-F]{1,8}$')
+
 ONT_STATE_ATTRS = (
     'op-stat', 'derived-states', 'model', 'vendor', 'onu-mac', 'mta-mac',
     'opt-sig-lvl', 'fe-opt-lvl', 'tx-opt-lvl', 'range-length', 'uptime',
@@ -145,7 +175,7 @@ def object_fields(node: ET.Element) -> dict:
         if len(elem) == 0:
             fields[tag] = (elem.text or '').strip()
             continue
-        if tag == 'linked-pon':
+        if tag in ('linked-pon', 'pon'):
             parts = {_local(e.tag): e.text for e in elem.iter()}
             fields['pon'] = f"{parts.get('card')}/{parts.get('gponport')}"
             continue
@@ -192,6 +222,7 @@ class E7Client:
         self._proc: subprocess.Popen | None = None
         self._buf = b''
         self._msg_id = 0
+        self._ref_ids: dict[str, dict[str, str]] = {}
 
     # -- session -------------------------------------------------------------
 
@@ -461,3 +492,234 @@ class E7Client:
             return None
         ont_id = self.ont_index().get(wanted)
         return self.get_ont(ont_id) if ont_id else None
+
+    # -- ONTs seen on the PONs ------------------------------------------------
+
+    def discovered_onts(self) -> list[dict]:
+        '''Every ONT the OLT currently sees on its PONs, provisioned or not.
+
+        Returns:
+            list[dict]: One dict per ONT: 'serno' (lowercase hex), 'vendor',
+                'model', 'onu-mac', 'mta-mac', 'reg-id', 'clei', 'pon'
+                ("card/port") and, when it is provisioned, 'ont' (its ONT ID),
+                'subscr-id', 'descr' and 'ontprof'; 'ont' is None for an
+                unprovisioned ONT.
+        '''
+        found = self.list_children('DiscOnt', 'discont', DISC_ONT_ATTRS, state=True)
+        result = []
+        for key, fields in found.items():
+            vendor = fields.get('vendor') or key[:4]
+            serno = key[len(vendor):] if key.startswith(vendor) else key
+            result.append({**fields, 'serno': serno.lower(), 'vendor': vendor,
+                           'ont': fields.get('ont') or None})
+        return result
+
+    # -- configuration changes ------------------------------------------------
+
+    def edit(self, object_xml: str) -> None:
+        '''Apply one ``<object operation="...">`` to the running config.
+
+        Raises:
+            NetconfError: the E7 refused the change.
+        '''
+        self.rpc('<edit-config><target><running/></target><config>'
+                 f'<top xmlns="{self.config_ns}">{object_xml}</top></config></edit-config>')
+
+    def ref_id(self, obj_type: str, name: str) -> str:
+        '''Numeric ID of a named object that configuration refers to, e.g.
+        ref_id('OntProf', '844G') -> '157'. Looked up once per session.
+
+        Args:
+            obj_type (str): 'OntProf', 'SvcTagAction' or 'BwProf' (any System
+                child type whose id carries a name).
+            name (str): Its display name.
+
+        Raises:
+            NotFound: no object of that type has that name.
+        '''
+        if obj_type not in self._ref_ids:
+            id_tag = obj_type.lower()
+            names: dict[str, str] = {}
+            after = ''
+            while True:
+                reply = self.rpc(self._filter(
+                    f'<object><type>System</type><id/><children><type>{obj_type}</type>'
+                    f'{after}<attr-list>name</attr-list></children></object>', False))
+                last = None
+                for e in reply.iter():
+                    if _local(e.tag) == id_tag and e.get('name') is not None:
+                        names[e.get('name')] = last = e.text
+                if last is None or not any(_local(e.tag) == 'more' for e in reply.iter()):
+                    break
+                after = (f'<after><type>{obj_type}</type>'
+                         f'<id><{id_tag}>{last}</{id_tag}></id></after>')
+            self._ref_ids[obj_type] = names
+        try:
+            return self._ref_ids[obj_type][name]
+        except KeyError:
+            raise NotFound(f'{self.host}: no {obj_type} named {name!r}') from None
+
+    @staticmethod
+    def _ref(obj_type: str, ref_id: str) -> str:
+        tag = obj_type.lower()
+        return f'<type>{obj_type}</type><id><{tag}>{ref_id}</{tag}></id>'
+
+    @staticmethod
+    def _eth_svc_id(ont_id, slot, port, index) -> str:
+        return (f'<ont>{int(ont_id)}</ont><ontslot>{int(slot)}</ontslot>'
+                f'<ontethany>{int(port)}</ontethany><ethsvc>{int(index)}</ethsvc>')
+
+    def create_ont(self, ont_id: str | int, serno: str, profile: str, subscr_id: str = '',
+                   descr: str = '', enabled: bool = True) -> None:
+        '''Provision an ONT, linked to its serial number.
+
+        Args:
+            ont_id (str | int): New ONT ID.
+            serno (str): Serial number without the vendor prefix (hex).
+            profile (str): ONT profile name, e.g. "844G".
+            subscr_id (str, optional): Subscriber ID.
+            descr (str, optional): Description, e.g. the subscriber's name.
+            enabled (bool, optional): Admin state. Defaults to True.
+
+        Raises:
+            AlreadyExists: an ONT with this ID exists.
+            NotFound: no ONT profile has that name.
+            NetconfError: the E7 refused it for another reason (e.g. the
+                serial number is already provisioned).
+        '''
+        if not SERIAL_RE.match(serno or ''):
+            raise ValueError(f'bad ONT serial number {serno!r}')
+        prof = self.ref_id('OntProf', profile)
+        try:
+            self.edit('<object operation="create"><type>Ont</type>'
+                      f'<id><ont>{int(ont_id)}</ont></id>'
+                      f'<admin>{"enabled" if enabled else "disabled"}</admin>'
+                      f'<serno>{serno.lower()}</serno>'
+                      f'<ontprof>{self._ref("OntProf", prof)}</ontprof>'
+                      f'<subscr-id>{escape(subscr_id)}</subscr-id><descr>{escape(descr)}</descr>'
+                      '</object>')
+        except NetconfError as exc:
+            if 'already exists' in (exc.message or ''):
+                raise AlreadyExists(exc.message, self.host) from None
+            raise
+
+    def set_ont_serial(self, ont_id: str | int, serno: str) -> None:
+        '''Point an existing ONT at a different serial number (ONT swap):
+        its ID, profile and services stay as they are.'''
+        if not SERIAL_RE.match(serno or ''):
+            raise ValueError(f'bad ONT serial number {serno!r}')
+        self.edit(f'<object operation="merge"><type>Ont</type><id><ont>{int(ont_id)}</ont></id>'
+                  f'<serno>{serno.lower()}</serno></object>')
+
+    def delete_ont(self, ont_id: str | int) -> None:
+        '''Remove an ONT. Its Ethernet services must be deleted first.'''
+        self.edit(f'<object operation="delete"><type>Ont</type><id><ont>{int(ont_id)}</ont></id>'
+                  '</object>')
+
+    def ont_services(self, ont_id: str | int) -> list[dict]:
+        '''Every Ethernet service on an ONT, on any of its ports.
+
+        Returns:
+            list[dict]: One dict per service: 'slot', 'port', 'index',
+                'port_type' (e.g. "OntRg"), 'name', and the ETH_SVC_ATTRS
+                ('tag-action' and 'bw-prof' as display names). Empty if the
+                ONT has no services or doesn't exist.
+        '''
+        oid = f'<ont>{int(ont_id)}</ont>'
+        services = []
+        seen = set()
+        for slot_type, slot_ids in self._children('Ont', oid):
+            if slot_type != 'OntSlot':
+                continue
+            for port_type, port_ids in self._children('OntSlot', slot_ids):
+                for _svc_type, svc_ids in self._children(port_type, port_ids, 'EthSvc'):
+                    if svc_ids in seen:
+                        continue
+                    seen.add(svc_ids)
+                    reply = self.rpc(self._filter(
+                        f'<object><type>EthSvc</type><id>{svc_ids}</id></object>', False))
+                    obj = next((e for e in reply.iter() if _local(e.tag) == 'object'), None)
+                    if obj is None:
+                        continue
+                    ident = next(e for e in obj if _local(e.tag) == 'id')
+                    parts = {_local(e.tag): e for e in ident}
+                    fields = object_fields(obj)
+                    services.append({
+                        'slot': parts['ontslot'].text, 'port': parts['ontethany'].text,
+                        'index': parts['ethsvc'].text, 'name': parts['ethsvc'].get('name', ''),
+                        'port_type': port_type,
+                        **{k: fields.get(k, '') for k in ETH_SVC_ATTRS},
+                    })
+        return services
+
+    def _children(self, obj_type: str, id_xml: str, child_type: str = '') -> list[tuple[str, str]]:
+        '''(type, inner id XML) of an object's configured children; empty
+        for objects that can't have any.'''
+        kind = f'<type>{child_type}</type>' if child_type else ''
+        try:
+            reply = self.rpc(self._filter(
+                f'<object><type>{obj_type}</type><id>{id_xml}</id><children>{kind}</children>'
+                '</object>', False))
+        except NetconfError as exc:
+            # Leaf objects, port types without services, missing objects.
+            if any(text in (exc.message or '') for text in (
+                    'no children', 'not a child', 'Object not found')):
+                return []
+            raise
+        children = []
+        for child in reply.iter():
+            if _local(child.tag) != 'child':
+                continue
+            ctype = next(e.text for e in child if _local(e.tag) == 'type')
+            ident = next(e for e in child if _local(e.tag) == 'id')
+            children.append((ctype, ''.join(f'<{_local(e.tag)}>{e.text}</{_local(e.tag)}>'
+                                            for e in ident)))
+        return children
+
+    def create_eth_svc(self, ont_id: str | int, name: str, tag_action: str, bw_profile: str,
+                       slot: int = RG_SLOT, port: int = RG_PORT, index: int = 1,
+                       enabled: bool = True) -> None:
+        '''Add an Ethernet service to an ONT port.
+
+        Args:
+            ont_id (str | int): ONT ID.
+            name (str): Service name, e.g. "Data1".
+            tag_action (str): Service tag action name (sets the VLAN).
+            bw_profile (str): Bandwidth profile name.
+            slot, port (int, optional): ONT port; defaults to the
+                residential-gateway port of GigaCenter ONTs (8/1).
+            index (int, optional): Service number on the port. Defaults to 1.
+            enabled (bool, optional): Admin state. Defaults to True.
+
+        Raises:
+            NotFound: the tag action or bandwidth profile doesn't exist.
+            AlreadyExists: the port already has a service with that index.
+            NetconfError: the E7 refused it for another reason.
+        '''
+        tag = self.ref_id('SvcTagAction', tag_action)
+        bw = self.ref_id('BwProf', bw_profile)
+        ident = self._eth_svc_id(ont_id, slot, port, index).replace(
+            '<ethsvc>', f'<ethsvc name={quoteattr(name)}>')
+        try:
+            self.edit(f'<object operation="create"><type>EthSvc</type><id>{ident}</id>'
+                      f'<admin>{"enabled" if enabled else "disabled"}</admin>'
+                      f'<tag-action>{self._ref("SvcTagAction", tag)}</tag-action>'
+                      f'<bw-prof>{self._ref("BwProf", bw)}</bw-prof></object>')
+        except NetconfError as exc:
+            if 'already exists' in (exc.message or ''):
+                raise AlreadyExists(exc.message, self.host) from None
+            raise
+
+    def set_eth_svc_admin(self, ont_id: str | int, enabled: bool, slot: int = RG_SLOT,
+                          port: int = RG_PORT, index: int = 1) -> None:
+        '''Enable or disable one Ethernet service (traffic stops while
+        disabled; the configuration is kept).'''
+        self.edit(f'<object operation="merge"><type>EthSvc</type>'
+                  f'<id>{self._eth_svc_id(ont_id, slot, port, index)}</id>'
+                  f'<admin>{"enabled" if enabled else "disabled"}</admin></object>')
+
+    def delete_eth_svc(self, ont_id: str | int, slot: int = RG_SLOT, port: int = RG_PORT,
+                       index: int = 1) -> None:
+        '''Remove one Ethernet service.'''
+        self.edit(f'<object operation="delete"><type>EthSvc</type>'
+                  f'<id>{self._eth_svc_id(ont_id, slot, port, index)}</id></object>')

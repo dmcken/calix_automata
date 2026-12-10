@@ -24,3 +24,11 @@ class NetconfError(CalixError):
         super().__init__(f'{host}: {message}' if host else message)
         self.message = message
         self.host = host
+
+
+class NotFound(CalixError):
+    '''A referenced object (profile, service tag action...) doesn't exist.'''
+
+
+class AlreadyExists(NetconfError):
+    '''A create was refused because the object already exists.'''

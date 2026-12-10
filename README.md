@@ -11,9 +11,13 @@ interface.
 
 List ONTs, look one up by ID or ONU MAC, and read its configuration plus
 live state (status, optical levels, range, bit error rates, uptime,
-firmware, alarm counts); reboot an ONT with `reset_ont()`. Generic
-`get_object()` / `list_children()` / `rpc()` are available for anything
-else the object model exposes. No provisioning or upgrade support yet.
+firmware, alarm counts); reboot an ONT with `reset_ont()`. List the ONTs
+each PON sees (`discovered_onts()`, provisioned or not) and an ONT's
+Ethernet services (`ont_services()`). Provision: create and delete ONTs and
+Ethernet services, swap an ONT's serial number, enable/disable a service.
+Generic `get_object()` / `list_children()` / `edit()` / `rpc()` are
+available for anything else the object model exposes. No firmware upgrade
+support.
 
 ## Requirements
 
@@ -65,11 +69,27 @@ Useful if you call `rpc()` / `get_object()` yourself:
   `reset-ont` takes `<object><type>Ont</type><id><ont>ID</ont></id>
   </object>` and answers "ONT not found." for an unknown ID (`reset_ont()`
   returns False then).
+- Changes are `<edit-config>` on `<running/>` (no candidate datastore)
+  with `operation="create|merge|delete"` on the `<object>`; they apply and
+  persist immediately. References to profiles, service tag actions and
+  bandwidth profiles are by numeric ID; replies add the display name as a
+  `name` attribute (`<ontprof name="844G">157</ontprof>`). `ref_id()` maps
+  names to IDs.
+- "ONT already exists." / "Ethernet service already exists." on create
+  (raised as `AlreadyExists`); an ONT with services can't be deleted until
+  they are.
+- Ethernet services are `EthSvc` objects addressed as
+  `<ont>N</ont><ontslot>S</ontslot><ontethany>P</ontethany><ethsvc>I</ethsvc>`
+  for any port type; on GigaCenter ONTs (e.g. 844G) slot 8 port 1 is the
+  residential-gateway port, the default in this package.
+- ONTs seen on the PONs are `DiscOnt` children of System (`<get>`), keyed
+  by vendor ID + serial (`CXNK0a0b0c`), with the ONU MAC, PON port and, if
+  provisioned, the ONT ID.
 
 ## Install
 
 ```sh
-pip install "calix_automata @ git+https://github.com/dmcken/calix_automata.git@v0.2.0"
+pip install "calix_automata @ git+https://github.com/dmcken/calix_automata.git@v0.3.0"
 ```
 
 ## Running tests
@@ -108,6 +128,27 @@ with calix_automata.E7Client('192.0.2.10', 'user', 'password') as e7:
         print('no such ONT')
 ```
 
+ONTs on the PONs that aren't provisioned yet:
+```python
+with calix_automata.E7Client('192.0.2.10', 'user', 'password') as e7:
+    for ont in e7.discovered_onts():
+        if ont['ont'] is None:
+            print(ont['serno'], ont['model'], ont['onu-mac'], ont['pon'])
+```
+
+Provision an ONT with one data service on its residential-gateway port
+(names are your OLT's own profile / tag action / bandwidth profile names):
+```python
+with calix_automata.E7Client('192.0.2.10', 'user', 'password') as e7:
+    e7.create_ont(1001, '0a0b0c', '844G', subscr_id='001001', descr='Example Subscriber')
+    e7.create_eth_svc(1001, 'Data1', 'Tag_Data_v0100', 'BW 1G')
+    print(e7.ont_services(1001))
+    e7.set_eth_svc_admin(1001, False)   # suspend; True to resume
+    e7.set_ont_serial(1001, '0d0e0f')   # replacement ONT, same ID and services
+    e7.delete_eth_svc(1001)             # deprovision: services first,
+    e7.delete_ont(1001)                 # then the ONT
+```
+
 ONT dicts use the E7's own attribute names, values as strings exactly as
 sent (`'opt-sig-lvl': '-22.000'` dBm, `'fe-opt-lvl': 'na'` when unknown,
 `'uptime'` in seconds (not the ONT's own uptime - it keeps counting
@@ -115,5 +156,7 @@ through `reset_ont()`), `'response-time'` in ns, bit error rates as the
 exponent n of 10^-n), plus `ont` (ID) and `pon` ("card/port").
 
 Errors are `calix_automata.exceptions.WrongPassword`, `DeviceUnavailable`
-(unreachable, timed out, connection dropped) and `NetconfError` (the device
-rejected a request), all subclasses of `CalixError`.
+(unreachable, timed out, connection dropped), `NetconfError` (the device
+rejected a request; `AlreadyExists` for a create of an existing object) and
+`NotFound` (no profile / tag action with that name), all subclasses of
+`CalixError`.
